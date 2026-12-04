@@ -148,7 +148,7 @@ void registerDualBusSource(DualProgramManager *manager)
     info.get_width = dual_bus_source_get_width;
     info.get_height = dual_bus_source_get_height;
     info.video_render = dual_bus_source_video_render;
-    info.icon_type = OBS_ICON_TYPE_SCENE;
+    info.icon_type = OBS_ICON_TYPE_CUSTOM;
 
     obs_register_source(&info);
 }

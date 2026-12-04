@@ -1,0 +1,113 @@
+name: "Compilar OBS Dual Program Plugin"
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-release:
+    name: "Compilar Plugin e Instalador x64"
+    runs-on: windows-latest
+
+    steps:
+      - name: "Descargar Código Fuente"
+        uses: actions/checkout@v4
+
+      - name: "Instalar Qt 6.7.2"
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.2'
+          arch: 'win64_msvc2019_64'
+          cache: false
+
+      - name: "Descargar Headers de OBS Studio"
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch 30.1.2 https://github.com/obsproject/obs-studio.git C:/obs-studio-src
+
+      - name: "Descargar Binarios de OBS Studio"
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/obsproject/obs-studio/releases/download/30.1.2/OBS-Studio-30.1.2.zip" -OutFile "obs.zip"
+          Expand-Archive -Path "obs.zip" -DestinationPath "C:/obs-studio-bin"
+
+      - name: "Generar librerías .lib para MSVC"
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          $libTool = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "lib.exe" -Recurse | Where-Object { $_.FullName -like "*\x64\lib.exe" } | Select-Object -First 1 -ExpandProperty FullName
+
+          $binDir = "C:\obs-studio-bin\bin\64bit"
+
+          foreach ($mod in @("obs", "obs-frontend-api")) {
+              & $dumpbin /EXPORTS "$binDir\$mod.dll" | Out-File -Encoding ascii "$binDir\$mod.exports"
+              $lines = @("EXPORTS")
+              Get-Content "$binDir\$mod.exports" | ForEach-Object {
+                  if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(\S+)') {
+                      $lines += $matches[1]
+                  }
+              }
+              $lines | Set-Content -Encoding ascii "$binDir\$mod.def"
+              & $libTool /def:"$binDir\$mod.def" /out:"$binDir\$mod.lib" /machine:x64
+          }
+
+      - name: "Configurar con CMake"
+        shell: pwsh
+        run: |
+          cmake -B build -S . `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DQt6_DIR="${{ env.Qt6_DIR }}/lib/cmake/Qt6" `
+            -DOBS_SRC_DIR="C:/obs-studio-src" `
+            -DOBS_BIN_DIR="C:/obs-studio-bin/bin/64bit"
+
+      - name: "Compilar DLL"
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: "Preparar Artefactos"
+        shell: pwsh
+        run: |
+          $dllFile = Get-ChildItem -Path "build" -Filter "obs-dual-program.dll" -Recurse | Select-Object -First 1
+          if (-not $dllFile) {
+              Write-Error "No se encontró obs-dual-program.dll"
+              exit 1
+          }
+          Copy-Item $dllFile.FullName "obs-dual-program.dll" -Force
+          Copy-Item $dllFile.FullName "installer/obs-dual-program.dll" -Force
+          Copy-Item "data" "installer/" -Recurse -Force
+
+      - name: "Instalar NSIS"
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+
+      - name: "Generar Instalador NSIS"
+        shell: pwsh
+        run: |
+          $nsisExe = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $nsisExe)) {
+              $nsisExe = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          }
+          & $nsisExe installer/installer.nsi
+
+      - name: "Generar ZIP Portátil"
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "dist/obs-plugins/64bit" -Force
+          New-Item -ItemType Directory -Path "dist/data/obs-plugins/obs-dual-program" -Force
+          Copy-Item "obs-dual-program.dll" "dist/obs-plugins/64bit/"
+          Copy-Item "data/locale" "dist/data/obs-plugins/obs-dual-program/" -Recurse
+          Compress-Archive -Path "dist/*" -DestinationPath "OBS_DualProgram_Manual_x64.zip" -Force
+
+      - name: "Publicar Artefactos"
+        uses: actions/upload-artifact@v4
+        with:
+          name: OBS_DualProgram_x64
+          path: |
+            installer/*.exe
+            OBS_DualProgram_Manual_x64.zip
+            obs-dual-program.dll
